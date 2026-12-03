@@ -2,14 +2,19 @@
 #import <objc/runtime.h>
 #import <UIKit/UIKit.h>
 
-// 改成 1 后可用 Console.app 过滤 [FiveA] 观察命中情况
-#define DEBUG_LOG 0
+// 1 = 打印 5G 相关的本地化查表，最多 200 条
+// 排查 CarPlay 时打开，Console.app 过滤 [FiveA]
+#define DEBUG_LOG 1
 
 static NSString *const kFrom = @"5G+";
 static NSString *const kTo   = @"5Gᴀ";
 
+static int gLogCount = 0;
+
 static void dbg(NSString *fmt, ...) {
 #if DEBUG_LOG
+    if (gLogCount >= 500) return;
+    gLogCount++;
     va_list ap;
     va_start(ap, fmt);
     NSString *line = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -22,22 +27,18 @@ static void dbg(NSString *fmt, ...) {
 
 static NSString *remap(NSString *s) {
     if (![s isKindOfClass:[NSString class]]) return s;
-    if ([s isEqualToString:kFrom]) {
-        dbg(@"hit 5G+ -> 5Gᴀ");
-        return kTo;
-    }
+    if ([s isEqualToString:kFrom]) return kTo;
     return s;
 }
 
 // ---------------------------------------------------------------
-// 路径 1：旧状态栏条目（Data Logo Switcher 走的同一条，
-//         已在 iOS 12–16 上验证，17 上是否仍被调用需实测）
+// 路径 1：旧状态栏条目（Data Logo Switcher 走的同一条）
 // ---------------------------------------------------------------
 %group GStatusItem
 %hook _UIStatusBarCellularItem
 - (NSString *)_stringForCellularType:(int)type {
     NSString *s = %orig;
-    dbg(@"path1 type=%d str=%@", type, s);
+    if ([s isEqualToString:kFrom]) dbg(@"path1 hit type=%d", type);
     return remap(s);
 }
 %end
@@ -45,22 +46,31 @@ static NSString *remap(NSString *s) {
 
 // ---------------------------------------------------------------
 // 路径 2：iOS 13+ 的 STStatusBarData 对象模型
-//         5G+ 文案一般挂在 string / crossfadeString 上
 // ---------------------------------------------------------------
 %group GDataEntry
 %hook STStatusBarDataCellularEntry
 - (NSString *)string {
-    return remap(%orig);
+    NSString *s = %orig;
+    if ([s isEqualToString:kFrom]) dbg(@"path2 hit string");
+    return remap(s);
 }
 - (NSString *)crossfadeString {
-    return remap(%orig);
+    NSString *s = %orig;
+    if ([s isEqualToString:kFrom]) dbg(@"path2 hit crossfade");
+    return remap(s);
 }
 %end
 %end
 
 // ---------------------------------------------------------------
-// 路径 3：兜底，直接拦 SystemStatusUI / UIKit 的本地化查表。
-//         不依赖私有类名，前两条都不命中时靠它。
+// 路径 3：本地化查表
+//
+// v1.1.0 起不再按 bundle 前缀过滤。CarPlay 的界面虽然跑在
+// SpringBoard 里，但 CarPlayUI.framework 有自己的 bundle，
+// 按前缀过滤会把它的查表请求漏掉。
+//
+// 改成：返回值或 key 等于 "5G+" 就换。这个字符串除了状态栏
+// 没有别的地方在用，全局替换的风险可以接受。
 // ---------------------------------------------------------------
 %group GLocalize
 %hook NSBundle
@@ -68,14 +78,22 @@ static NSString *remap(NSString *s) {
                               value:(NSString *)value
                               table:(NSString *)tableName {
     NSString *r = %orig;
-    if (![r isEqualToString:kFrom]) return r;
-    NSString *bid = [self bundleIdentifier];
-    if ([bid hasPrefix:@"com.apple.SystemStatus"] ||
-        [bid hasPrefix:@"com.apple.UIKit"] ||
-        [bid isEqualToString:@"com.apple.SpringBoard"]) {
-        dbg(@"path3 bundle=%@ key=%@", bid, key);
+
+    if ([r isEqualToString:kFrom] || [key isEqualToString:kFrom]) {
+        dbg(@"path3 hit bundle=%@ key=%@ table=%@", [self bundleIdentifier], key, tableName);
         return kTo;
     }
+
+    if ([key rangeOfString:@"5G"].location != NSNotFound &&
+        [r rangeOfString:@"5G"].location != NSNotFound) {
+        // 日常的 plain "5G" 会刷屏，跳过；CarPlay 的 bundle 一律记
+        BOOL noisy = [r isEqualToString:@"5G"];
+        BOOL isCarPlay = ([[self bundleIdentifier] rangeOfString:@"CarPlay"].location != NSNotFound);
+        if (!noisy || isCarPlay) {
+            dbg(@"probe bundle=%@ key=%@ table=%@ val=%@", [self bundleIdentifier], key, tableName, r);
+        }
+    }
+
     return r;
 }
 %end
@@ -83,11 +101,9 @@ static NSString *remap(NSString *s) {
 
 %ctor {
     if (objc_getClass("_UIStatusBarCellularItem")) {
-        dbg(@"init GStatusItem");
         %init(GStatusItem);
     }
     if (objc_getClass("STStatusBarDataCellularEntry")) {
-        dbg(@"init GDataEntry");
         %init(GDataEntry);
     }
     %init(GLocalize);

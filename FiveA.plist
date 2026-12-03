@@ -2,7 +2,11 @@
     Filter = {
         Bundles = (
             "com.apple.SpringBoard",
-            "com.apple.SystemStatusServer"
+            "com.apple.SystemStatusServer",
+            "com.apple.CarPlay",
+            "com.apple.CarPlayUI",
+            "com.apple.CarPlayShell",
+            "com.apple.AutoSettings"
         );
     };
 }
